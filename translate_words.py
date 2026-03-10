@@ -1,66 +1,86 @@
-import pandas as pd
-from openai import OpenAI
-from tqdm import tqdm
-import concurrent.futures
+import requests
+import json
 import time
+import pandas as pd
+from tqdm import tqdm
+import os
 
-# -------------------------
-# 1️⃣ OpenAI API kaliti
-# -------------------------
-client = OpenAI(api_key="YOUR_API_KEY")  # YOUR_API_KEY o'rniga sizning API kalit
-
-# -------------------------
-# 2️⃣ Fayllar
-# -------------------------
-INPUT_FILE = "words_alpha.txt"  # siz yuklagan 430k so'z
+# -----------------------------
+# Config
+# -----------------------------
+GITHUB_URL = "https://raw.githubusercontent.com/dwyl/english-words/master/words_dictionary.json"
 OUTPUT_FILE = "words_uz.csv"
-BATCH_SIZE = 1000       # har batch 1000 so'z
-MAX_WORKERS = 20        # parallel ishchi (tezlikni oshiradi)
+BATCH_SIZE = 50    # RAM va API limit uchun kichikroq
+MAX_RETRY = 3      # Retry xatolikda
+GOOGLE_API_KEY = "YOUR_GOOGLE_API_KEY"  # shu yerga Google Translate API key
+TRANSLATE_URL = f"https://translation.googleapis.com/language/translate/v2?key={GOOGLE_API_KEY}"
 
-# -------------------------
-# 3️⃣ So'zlarni o'qish
-# -------------------------
-with open(INPUT_FILE, "r", encoding="utf-8") as f:
-    words = [w.strip() for w in f.readlines()]
+# -----------------------------
+# GitHub faylini olish
+# -----------------------------
+response = requests.get(GITHUB_URL)
+data = response.json()
+words = list(data.keys())
+print("Birinchi 10 so'z:", words[:10])
 
-# batchlarga bo'lish
-batches = [words[i:i+BATCH_SIZE] for i in range(0, len(words), BATCH_SIZE)]
+# -----------------------------
+# Resume support: oldin tarjima qilinganlarni o‘qish
+# -----------------------------
+if os.path.exists(OUTPUT_FILE):
+    df_existing = pd.read_csv(OUTPUT_FILE)
+    processed_words = set(df_existing['word'].tolist())
+    words_to_process = [w for w in words if w not in processed_words]
+    print(f"{len(words_to_process)} so'z qolgan tarjima uchun")
+else:
+    words_to_process = words
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        f.write("word,translation,example_sentence\n")
 
-# -------------------------
-# 4️⃣ Batchni AI ga yuboradigan funksiya
-# -------------------------
-def process_batch(batch):
-    prompt = f"""
-Translate these English words into Uzbek and provide a natural example sentence for each.
-Return in CSV format: word,translation,example_sentence
+# -----------------------------
+# Batch hosil qilish
+# -----------------------------
+batches = [words_to_process[i:i+BATCH_SIZE] for i in range(0, len(words_to_process), BATCH_SIZE)]
 
-Words:
-{', '.join(batch)}
-"""
-    try:
-        response = client.responses.create(
-            model="gpt-4.1-mini",
-            input=prompt
-        )
-        return response.output_text
-    except Exception as e:
-        print("Error:", e)
-        return ""
+# -----------------------------
+# Batchni tarjima qilish funksiyasi
+# -----------------------------
+def translate_word(word):
+    for attempt in range(MAX_RETRY):
+        try:
+            payload = {
+                "q": f"{word} - make a natural example sentence in Uzbek using this word",
+                "source": "en",
+                "target": "uz",
+                "format": "text"
+            }
+            r = requests.post(TRANSLATE_URL, json=payload, timeout=30)
+            if r.status_code == 200:
+                res = r.json()
+                translated_text = res['data']['translations'][0]['translatedText']
+                # Agar Libre style "—" bo‘lsa ajratish, aks holda example bo‘sh
+                if "—" in translated_text:
+                    translation, example = translated_text.split("—", 1)
+                else:
+                    translation, example = translated_text, ""
+                return word, translation.strip(), example.strip()
+            else:
+                print(f"API error {r.status_code}, retry {attempt+1}")
+        except Exception as e:
+            print(f"Exception: {e}, retry {attempt+1}")
+        time.sleep(2)
+    return word, "", ""  # agar xatolik bo‘lsa
 
-# -------------------------
-# 5️⃣ Parallel ishlash
-# -------------------------
-results = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-    for r in tqdm(executor.map(process_batch, batches), total=len(batches)):
-        if r:
-            results.append(r)
-        time.sleep(0.1)  # API blok bo'lmasligi uchun kichik delay
-
-# -------------------------
-# 6️⃣ CSV ga yozish
-# -------------------------
-with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-    f.write("\n".join(results))
+# -----------------------------
+# Barcha batchlarni aylantirish
+# -----------------------------
+for batch in tqdm(batches):
+    results = []
+    for w in batch:
+        res = translate_word(w)
+        results.append(res)
+    # CSV ga append qilish
+    df = pd.DataFrame(results, columns=['word','translation','example_sentence'])
+    df.to_csv(OUTPUT_FILE, mode='a', index=False, header=False, encoding='utf-8')
+    time.sleep(1)  # API limit oldini olish
 
 print("✅ Tayyor:", OUTPUT_FILE)
